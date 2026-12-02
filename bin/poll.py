@@ -11,12 +11,13 @@ logger.addHandler(handler)
 
 import os
 import re
-from datetime import date
+from datetime import date, datetime
 from os.path import join as joinpath
 
 from buildkite import all_started_builds, all_canceled_builds, build_url
 from buildkite import get_buildkite_job_tags, BUILDKITE_PATH, BUILDKITE_QUEUE
 import job_schedulers
+from job_schedulers import job_gpu_count
 
 # Time window to query buildkite jobs
 NHOURS = 96
@@ -32,6 +33,69 @@ DEFAULT_PIPELINE_LIMIT = float("inf")  # no cap unless the pipeline is listed be
 PIPELINE_LIMITS = {
     "oceananigans-distributed": 3,
 }
+
+# Max GPUs held by submitted (pending + running) Slurm jobs per build creator,
+# across all pipelines. Slurm cannot enforce this itself because every job runs
+# under the shared service account. A GPU job that would push its creator over
+# the cap is left 'scheduled' in buildkite and reconsidered next poll. A creator
+# holding no GPUs can always submit one job, so a job requesting more GPUs than
+# the cap still runs, alone. Every pipeline is capped except those whose slug
+# is in CREATOR_UNCAPPED_PIPELINES. Builds on those pipelines, builds
+# without a creator, scheduled builds (e.g. nightlies), and builds on their
+# pipeline's default branch are neither capped nor counted toward their
+# creator's cap.
+# The cap applies only during weekday working hours (Pacific time); outside
+# them there is no cap.
+# Lowering the cap never cancels jobs: a creator already over it keeps their
+# jobs but submits nothing new until they drop below it.
+# Per-creator overrides go in CREATOR_GPU_LIMITS, keyed by buildkite email, and
+# likewise apply only during working hours. The cap only runs on the queues in
+# CREATOR_CAPPED_QUEUES; elsewhere every job is submitted as before.
+CREATOR_CAPPED_QUEUES = {"clima"}
+CREATOR_CAP_ENABLED = BUILDKITE_QUEUE in CREATOR_CAPPED_QUEUES
+CAP_TIMEZONE = "America/Los_Angeles"  # Pacific time, PST or PDT
+WORKDAY_HOURS = (8, 18)  # [start, end) local hour, Monday to Friday
+WORKDAY_CREATOR_GPU_LIMIT = 2
+CREATOR_GPU_LIMITS = {}
+CREATOR_UNCAPPED_PIPELINES = {  # pipeline slugs
+    "climacoupler-coarse-nightly-amip",
+    "climacoupler-amip",
+    "climaland-long-runs",
+    "climaatmos-gpulongruns",
+    "climacoupler-longruns",
+}
+
+def is_working_hours(now=None):
+    """Whether the given time (default: now) falls in WORKDAY_HOURS on a
+    weekday, in CAP_TIMEZONE."""
+    # Imported here so queues without the cap do not need Python 3.9+
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(CAP_TIMEZONE)
+    local = (now or datetime.now(tz)).astimezone(tz)
+    start, end = WORKDAY_HOURS
+    return local.weekday() < 5 and start <= local.hour < end
+
+def creator_gpu_limit(creator, working_hours):
+    """GPU cap for a creator: their CREATOR_GPU_LIMITS override, else
+    WORKDAY_CREATOR_GPU_LIMIT, during working hours; no cap outside them."""
+    if not working_hours:
+        return float("inf")
+    return CREATOR_GPU_LIMITS.get(creator, WORKDAY_CREATOR_GPU_LIMIT)
+
+def capped_creator(build):
+    """Email of the creator whose GPU cap applies to this build, or None if the
+    cap is off on this queue, the pipeline is in CREATOR_UNCAPPED_PIPELINES,
+    the build is scheduled, the build has no creator, or it runs on its
+    pipeline's default branch."""
+    if not CREATOR_CAP_ENABLED or build.get('source') == 'schedule':
+        return None
+    pipeline = build.get('pipeline') or {}
+    if pipeline.get('slug') in CREATOR_UNCAPPED_PIPELINES:
+        return None
+    default_branch = pipeline.get('default_branch')
+    if default_branch and build.get('branch') == default_branch:
+        return None
+    return (build.get('creator') or {}).get('email')
 
 def pipeline_slug_from_url(url):
     """Extract the buildkite pipeline slug from a job/build web_url, e.g.
@@ -56,6 +120,18 @@ try:
 
     # poll the buildkite API to check if there are any scheduled/running builds
     builds = all_started_builds(NHOURS)
+
+    # Count GPUs held by each creator's active Slurm jobs, so we can enforce
+    # per-creator GPU caps below. Updated in-loop as we submit.
+    working_hours = CREATOR_CAP_ENABLED and is_working_hours()
+    creator_gpus = {}
+    for build in builds:
+        creator = capped_creator(build)
+        if creator is None:
+            continue
+        for job in build['jobs']:
+            if job.get('web_url') in current_jobs:
+                creator_gpus[creator] = creator_gpus.get(creator, 0) + job_gpu_count(job)
 
     # Accumulate jobs to be canceled in one batch 
     jobs_to_cancel = []
@@ -126,10 +202,24 @@ try:
                         f"Deferring job, pipeline '{slug}' at cap {limit}: {buildkite_url}"
                     )
                     continue
+                # Enforce per-creator GPU cap, deferring the same way.
+                creator = capped_creator(build)
+                gpus = job_gpu_count(job)
+                if creator is not None and gpus > 0:
+                    held = creator_gpus.get(creator, 0)
+                    creator_limit = creator_gpu_limit(creator, working_hours)
+                    if held > 0 and held + gpus > creator_limit:
+                        logger.info(
+                            f"Deferring job, creator '{creator}' holds {held} of "
+                            f"{creator_limit} GPUs: {buildkite_url}"
+                        )
+                        continue
                 logger.info(f"New job: {pipeline_name}, {buildkite_url}")
                 scheduler.submit_job(logger, log_dir, job)
-                # Count this submission so the cap holds within a single poll pass
+                # Count this submission so the caps hold within a single poll pass
                 pipeline_counts[slug] = pipeline_counts.get(slug, 0) + 1
+                if creator is not None:
+                    creator_gpus[creator] = creator_gpus.get(creator, 0) + gpus
 
     # Cancel jobs in canceled builds
     canceled_builds = all_canceled_builds()
