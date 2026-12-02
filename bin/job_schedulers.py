@@ -175,6 +175,8 @@ def set_gres(queue, slurm_keys):
 
 class JobScheduler:
     def submit_job(self, logger, build_log_dir, job):
+        """Submit a buildkite job. Returns the scheduler's job ID, or None if
+        submission failed."""
         raise NotImplementedError("Subclass must implement submit_job")
 
     def cancel_jobs(self, logger, job_ids):
@@ -240,6 +242,7 @@ class SlurmJobScheduler(JobScheduler):
             slurm_job_id = int(result.stdout)
             log_path = joinpath(build_log_dir, f'slurm-{slurm_job_id}.log')
             logger.info(f"Slurm job submitted, ID: {slurm_job_id}, log: {log_path}")
+            return slurm_job_id
 
         except subprocess.CalledProcessError as e:
             # TODO: Run a minimal failing slurm job to return the error to buildkite
@@ -274,6 +277,7 @@ class SlurmJobScheduler(JobScheduler):
                 )
             except:
                 logger.error("Failed to submit error job to Slurm")
+            return None
 
     def cancel_jobs(self, logger, job_ids):
         cmd = ['scancel', '--name=buildkite']
