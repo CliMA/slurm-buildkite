@@ -33,6 +33,11 @@ def gpu_is_requested(scheduler_tags):
     found = any("gpu" in key or "gpu" in value for key, value in scheduler_tags.items())
     return found
 
+def parse_gpu_count(value):
+    """GPU count from a Slurm GPU option value, which may name a type:
+    '4' -> 4, 'h100:8' -> 8. Raises ValueError if there is no integer count."""
+    return int(str(value).rsplit(':', 1)[-1])
+
 # Determine the number of GPUs requested from slurm_keys
 def get_gpu_count(slurm_keys):
     """
@@ -59,6 +64,50 @@ def get_gpu_count(slurm_keys):
         return gpus_per_node * nodes
 
     # Default to 1 (only called when GPU is requested, so we need at least 1)
+    return 1
+
+def min_node_count(slurm_keys):
+    """Minimum node count from `slurm_nodes`, which Slurm takes as N or
+    min-max: '2' -> 2, '2-4' -> 2. Returns 1 if unset or unparseable."""
+    nodes = slurm_keys.get('slurm_nodes', '1').split('-', 1)[0]
+    return int(nodes) if nodes.isdigit() and int(nodes) > 0 else 1
+
+def min_task_count(slurm_keys, nodes):
+    """Task count from `slurm_ntasks`, else `slurm_ntasks_per_node` * nodes,
+    else 1. Raises ValueError if the tag present is not an integer."""
+    if 'slurm_ntasks' in slurm_keys:
+        return int(slurm_keys['slurm_ntasks'])
+    if 'slurm_ntasks_per_node' in slurm_keys:
+        return int(slurm_keys['slurm_ntasks_per_node']) * nodes
+    return 1
+
+def job_gpu_count(job):
+    """Number of GPUs a buildkite job requests through its slurm_* agent tags,
+    or 0 for a CPU-only job. Checks, in order: an explicit `slurm_gres` count
+    such as 'gpu:p100:4' (per node), `slurm_gpus` (total),
+    `slurm_gpus_per_task` * tasks, and `slurm_gpus_per_node` * nodes. A node
+    range such as `slurm_nodes=2-4` counts as its minimum. A GPU job whose
+    tags hold no parseable count counts as 1, so one malformed job cannot
+    abort a whole poll."""
+    slurm_keys = {k: v for k, v in get_buildkite_job_tags(job).items() if k.startswith('slurm_')}
+    if not gpu_is_requested(slurm_keys):
+        return 0
+    nodes = min_node_count(slurm_keys)
+    gres = slurm_keys.get('slurm_gres', '')
+    if gres.startswith('gpu'):
+        count = gres.split(':')[-1]
+        if count.isdigit():
+            # --gres is per node, so a multi-node job holds count * nodes GPUs
+            return int(count) * nodes
+    try:
+        if 'slurm_gpus' in slurm_keys:
+            return parse_gpu_count(slurm_keys['slurm_gpus'])
+        if 'slurm_gpus_per_task' in slurm_keys:
+            return parse_gpu_count(slurm_keys['slurm_gpus_per_task']) * min_task_count(slurm_keys, nodes)
+        if 'slurm_gpus_per_node' in slurm_keys:
+            return parse_gpu_count(slurm_keys['slurm_gpus_per_node']) * nodes
+    except ValueError:
+        pass
     return 1
 
 # Determine the explicitly-requested GPU type from slurm_gres, if any
