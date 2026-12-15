@@ -112,3 +112,18 @@ script are honored, and options after `--` override them.
 
 Tests: `python3 -m unittest tests/test_chainrun.py` runs against a fake scheduler,
 `python3 tests/live_chainrun.py` submits short jobs to the real one.
+
+## Prefetched artifacts on Central
+
+Downloads on Central's compute nodes are slow, and large artifacts such as the CUDA
+runtimes may time jobs out.
+`cluster_environments/caltech_central.sh` works around this by adding a shared depot,
+`/resnick/groups/esm/PrefetchedArtifacts`, to the end of `JULIA_DEPOT_PATH`. Julia checks
+every depot for an artifact before downloading it, so anything already in the shared depot
+is used directly.
+
+A daily cron job under `esmbuild` on login3 runs `bin/harvest_artifacts.sh`, which copies
+each artifact of 50 MB or more out of the build depots under
+`/resnick/scratch/esm/slurm-buildkite`.
+
+Only `esmbuild` should write to the depot, since it can only prune files it owns.
