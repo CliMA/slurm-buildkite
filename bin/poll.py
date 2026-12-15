@@ -11,7 +11,8 @@ logger.addHandler(handler)
 
 import os
 import re
-from datetime import date, datetime
+import time
+from datetime import date
 from os.path import join as joinpath
 
 from buildkite import all_started_builds, all_canceled_builds, build_url
@@ -44,15 +45,14 @@ PIPELINE_LIMITS = {
 # without a creator, scheduled builds (e.g. nightlies), and builds on their
 # pipeline's default branch are neither capped nor counted toward their
 # creator's cap.
-# The cap applies only during weekday working hours (Pacific time); outside
-# them there is no cap.
+# The cap applies only during weekday working hours in the host's local time
+# zone (Pacific on clima); outside them there is no cap.
 # Lowering the cap never cancels jobs: a creator already over it keeps their
 # jobs but submits nothing new until they drop below it.
 # The cap only runs on the queues in CREATOR_CAPPED_QUEUES; elsewhere every job
 # is submitted as before.
 CREATOR_CAPPED_QUEUES = {"clima"}
 CREATOR_CAP_ENABLED = BUILDKITE_QUEUE in CREATOR_CAPPED_QUEUES
-CAP_TIMEZONE = "America/Los_Angeles"  # Pacific time, PST or PDT
 WORKDAY_HOURS = (8, 18)  # [start, end) local hour, Monday to Friday
 WORKDAY_CREATOR_GPU_LIMIT = 2
 CREATOR_UNCAPPED_PIPELINES = {  # pipeline slugs
@@ -64,14 +64,11 @@ CREATOR_UNCAPPED_PIPELINES = {  # pipeline slugs
 }
 
 def is_working_hours(now=None):
-    """Whether the given time (default: now) falls in WORKDAY_HOURS on a
-    weekday, in CAP_TIMEZONE."""
-    # Imported here so queues without the cap do not need Python 3.9+
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo(CAP_TIMEZONE)
-    local = (now or datetime.now(tz)).astimezone(tz)
+    """Whether the given time (seconds since the epoch, default: now) falls in
+    WORKDAY_HOURS on a weekday, in the host's local time zone."""
+    local = time.localtime(now)
     start, end = WORKDAY_HOURS
-    return local.weekday() < 5 and start <= local.hour < end
+    return local.tm_wday < 5 and start <= local.tm_hour < end
 
 def creator_gpu_limit(working_hours):
     """GPU cap per creator: WORKDAY_CREATOR_GPU_LIMIT during working hours;
