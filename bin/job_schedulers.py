@@ -1,11 +1,13 @@
 import subprocess
 import dbm
+from datetime import datetime
 import os
 from os.path import join as joinpath
 import re
 import shutil
 from buildkite import get_buildkite_job_tags, BUILDKITE_EXCLUDE_NODES
 from buildkite import BUILDKITE_PATH, BUILDKITE_QUEUE
+import excluded_gpus
 
 DEFAULT_SCHEDULER = os.environ.get('JOB_SYSTEM', 'slurm')
 DEFAULT_TIMELIMIT = '1:05:00'
@@ -27,6 +29,9 @@ DEFAULT_PBS_SERVERS = {"derecho": "desched1"}
 # GPU type can be overridden by explicitly setting slurm_gres
 # Queues not listed here will not have a default GPU type applied
 DEFAULT_GPU_TYPES = {"central": "p100"}
+
+# Slurm's reason for a job that `scontrol requeuehold` put back in the queue
+HELD_REASON = "job requeued in held state"
 
 # Search for the word "gpu" in the given dict
 def gpu_is_requested(scheduler_tags):
@@ -185,6 +190,9 @@ class JobScheduler:
     def current_jobs(self, logger):
         raise NotImplementedError("Subclass must implement current_jobs")
 
+    def release_held_jobs(self, logger):
+        """Retry jobs that gave back an excluded GPU. Only Slurm needs this."""
+
 class SlurmJobScheduler(JobScheduler):
     def submit_job(self, logger, build_log_dir, job):
         job_id = job['id']
@@ -316,6 +324,30 @@ class SlurmJobScheduler(JobScheduler):
                 logger.warning(f"{url} has multiple slurmjobs: {current_jobs[url]})")
 
         return current_jobs
+
+    def release_held_jobs(self, logger):
+        """Release jobs that excluded_gpus.py requeued in a held state: one per
+        free allowed GPU, oldest first, and all of them every 10 minutes. On a
+        busy cluster a GPU is rarely free at the moment of a poll, so without
+        the timed release held jobs could wait forever behind pending ones."""
+        if not excluded_gpus.excluded_gpus():
+            return
+        try:
+            squeue = excluded_gpus.run(
+                'squeue', '--noheader', '--me', '--name=buildkite',
+                '--states=PENDING', '--sort=i', '--format=%A,%r')
+            held = [line.split(',')[0] for line in squeue.splitlines()
+                    if line.endswith(HELD_REASON)]
+            if not held:
+                return
+            if datetime.now().minute % 10 != 0:
+                every, used = excluded_gpus.node_gpus(os.uname().nodename.split('.')[0])
+                held = held[:len(every - excluded_gpus.excluded_gpus() - used)]
+            for job_id in held:
+                logger.info(f"Releasing job held for an allowed GPU: {job_id}")
+                excluded_gpus.run('scontrol', 'release', job_id)
+        except Exception:
+            logger.error("Failed to release held jobs", exc_info=True)
 
     def format_resource(self, key, value):
         key = key.split('slurm_', 1)[1].replace('_', '-')

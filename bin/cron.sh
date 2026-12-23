@@ -8,6 +8,9 @@ case "$(hostname)" in
     "clima.gps.caltech.edu")
         export BUILDKITE_PATH="/clima/slurm-buildkite"
         export BUILDKITE_QUEUE='clima'
+        # GPUs that buildkite jobs must not run on, by nvidia-smi index
+        # (see bin/excluded_gpus.py)
+        export BUILDKITE_EXCLUDE_GPUS='1,7'
         ;;
     # TODO: Figure out a way to avoid collisions with hostnames like "cron"
     # `hostname -f` on Derecho does not help

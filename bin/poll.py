@@ -106,6 +106,8 @@ try:
     logger.info(f"Current jobs (submitted or started): {len(current_jobs)}")
     logger.debug(f"Current jobs: {current_jobs}")
 
+    scheduler.release_held_jobs(logger)
+
     # Count active (submitted + running) Slurm jobs per pipeline, so we can
     # enforce per-pipeline concurrency caps below. Updated in-loop as we submit.
     pipeline_counts = {}
